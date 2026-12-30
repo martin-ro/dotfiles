@@ -6,150 +6,73 @@ local config = {
   auto_send_single = false,
 }
 
-local function herdr(args)
-  local result = vim.system(vim.list_extend({ "herdr" }, args), { text = true }):wait()
+local function hc(args)
+  local result = vim.system(vim.list_extend({ "hc" }, args), { text = true }):wait()
   if result.code ~= 0 then
     return nil, (result.stderr ~= "" and result.stderr or result.stdout)
   end
   return result.stdout
 end
 
-local function list_panes()
-  local out, err = herdr({ "pane", "list" })
+local function hc_json(args)
+  local out, err = hc(args)
   if not out then
     return nil, err
   end
-  local ok, decoded = pcall(vim.json.decode, out)
+  local ok, decoded = pcall(vim.json.decode, out, { luanil = { object = true, array = true } })
   if not ok or type(decoded) ~= "table" then
-    return nil, "could not parse 'herdr pane list' output"
+    return nil, "could not parse 'hc " .. args[1] .. "' output"
   end
-  return decoded.result and decoded.result.panes or {}
+  return decoded
 end
 
+-- Agents are Herdr terminals with a status (idle, working, done, ...).
+-- Shells, lazygit and nvim have none.
 local function candidate_panes()
-  local panes, err = list_panes()
-  if not panes then
-    return nil, err
-  end
+  local me = vim.env.HC_TERMINAL_ID
+  local info = me and hc_json({ "get", me, "--json" }) or {}
+  local labels = info.labels or {}
 
-  local self_id = vim.env.HERDR_PANE_ID
-  local self_workspace = vim.env.HERDR_WORKSPACE_ID
-  local self_tab = vim.env.HERDR_TAB_ID
-  if not self_id then
-    for _, p in ipairs(panes) do
-      if p.focused then
-        self_id, self_workspace, self_tab = p.pane_id, p.workspace_id, p.tab_id
-      end
+  local here = {}
+  if labels["herdr.space"] then
+    local res = hc_json({ "ls", "--json", "--label", "herdr.space=" .. labels["herdr.space"] })
+    for _, t in ipairs(res and res.terminals or {}) do
+      here[t.address] = true
     end
   end
 
+  local res, err = hc_json({ "ls", "--json" })
+  if not res then
+    return nil, err
+  end
+
   local candidates = {}
-  for _, p in ipairs(panes) do
-    local in_scope = not config.same_workspace_only or p.workspace_id == self_workspace
-    if p.agent and p.pane_id ~= self_id and in_scope then
-      table.insert(candidates, p)
+  for _, t in ipairs(res.terminals or {}) do
+    local in_scope = not config.same_workspace_only or here[t.address]
+    if t.status and t.address ~= me and in_scope then
+      t.display = string.format("%s  [%s · %s]  %s", t.name or t.address, t.agent or "?", t.status, t.where or "")
+      table.insert(candidates, t)
     end
   end
 
   table.sort(candidates, function(a, b)
-    local aw = a.workspace_id == self_workspace
-    local bw = b.workspace_id == self_workspace
-    if aw ~= bw then
-      return aw
+    local ah, bh = here[a.address] or false, here[b.address] or false
+    if ah ~= bh then
+      return ah
     end
-    local ai = a.agent_status == "idle"
-    local bi = b.agent_status == "idle"
+    local ai = a.status == "idle" or a.status == "done"
+    local bi = b.status == "idle" or b.status == "done"
     if ai ~= bi then
       return ai
     end
-    local at = a.tab_id == self_tab
-    local bt = b.tab_id == self_tab
+    local at, bt = a.where == labels.where, b.where == labels.where
     if at ~= bt then
       return at
     end
-    return tostring(a.pane_id) < tostring(b.pane_id)
+    return a.address < b.address
   end)
 
-  return candidates, nil, self_workspace
-end
-
-local function herdr_json(args)
-  local out, err = herdr(args)
-  if not out then
-    return nil, err
-  end
-  local ok, decoded = pcall(vim.json.decode, out)
-  if not ok or type(decoded) ~= "table" then
-    return nil, "could not parse herdr output"
-  end
-  return decoded.result
-end
-
-local function workspace_labels(candidates, self_workspace)
-  local needed = false
-  for _, c in ipairs(candidates) do
-    if c.workspace_id ~= self_workspace then
-      needed = true
-      break
-    end
-  end
-  if not needed then
-    return {}
-  end
-
-  local labels = {}
-  local res = herdr_json({ "workspace", "list" })
-  for _, w in ipairs(res and res.workspaces or {}) do
-    labels[w.workspace_id] = w.label or ("workspace " .. tostring(w.number))
-  end
-  return labels
-end
-
-local function enrich(candidates, self_workspace)
-  local ws_labels = workspace_labels(candidates, self_workspace)
-  local tab_labels = {}
-  for _, c in ipairs(candidates) do
-    local pane_label = c.label
-    if not pane_label then
-      local res = herdr_json({ "pane", "get", c.pane_id })
-      pane_label = res and res.pane and res.pane.label
-    end
-
-    if c.tab_id and tab_labels[c.tab_id] == nil then
-      local res = herdr_json({ "tab", "get", c.tab_id })
-      local tab = res and res.tab
-      tab_labels[c.tab_id] = tab and (tab.label or ("tab " .. tostring(tab.number))) or false
-    end
-
-    local name = pane_label or c.agent or c.pane_id
-    if c.agent and name ~= c.agent then
-      name = name .. " (" .. c.agent .. ")"
-    end
-    local status = c.agent_status or "?"
-    local parts = {}
-    if c.workspace_id ~= self_workspace and ws_labels[c.workspace_id] then
-      table.insert(parts, ws_labels[c.workspace_id])
-    end
-    local tab_label = c.tab_id and tab_labels[c.tab_id]
-    if tab_label then
-      table.insert(parts, tab_label)
-    end
-    table.insert(parts, name)
-    c.display = string.format("%s  [%s]", table.concat(parts, " · "), status)
-  end
   return candidates
-end
-
-local function send(pane_id, payload)
-  local _, err = herdr({ "pane", "send-text", pane_id, payload })
-  if err then
-    return false, err
-  end
-  local _, key_err = herdr({ "pane", "send-keys", pane_id, "Enter" })
-  if key_err then
-    return false, key_err
-  end
-  return true
 end
 
 local function dispatch(ref, body)
@@ -166,7 +89,7 @@ local function dispatch(ref, body)
       payload = payload .. "\n\n" .. body
     end
 
-    local candidates, err, self_workspace = candidate_panes()
+    local candidates, err = candidate_panes()
     if not candidates then
       vim.notify("herdr-agent: " .. err, vim.log.levels.ERROR)
       return
@@ -176,14 +99,12 @@ local function dispatch(ref, body)
       return
     end
 
-    enrich(candidates, self_workspace)
-
-    local function deliver(pane)
-      local ok, send_err = send(pane.pane_id, payload)
-      if ok then
-        vim.notify("herdr-agent: sent " .. ref .. " → " .. (pane.display or pane.pane_id))
-      else
+    local function deliver(t)
+      local _, send_err = hc({ "send", t.address, payload })
+      if send_err then
         vim.notify("herdr-agent: send failed: " .. send_err, vim.log.levels.ERROR)
+      else
+        vim.notify("herdr-agent: sent " .. ref .. " → " .. t.display)
       end
     end
 
@@ -194,8 +115,8 @@ local function dispatch(ref, body)
 
     vim.ui.select(candidates, {
       prompt = "discuss with →",
-      format_item = function(p)
-        return p.display or p.pane_id
+      format_item = function(t)
+        return t.display
       end,
     }, function(choice)
       if choice then
