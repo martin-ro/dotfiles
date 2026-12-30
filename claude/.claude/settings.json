@@ -19,17 +19,8 @@
     ]
   },
   "enabledPlugins": {
-    "ponytail@ponytail": true,
     "php-lsp@claude-plugins-official": true,
     "clangd-lsp@claude-plugins-official": true
-  },
-  "extraKnownMarketplaces": {
-    "ponytail": {
-      "source": {
-        "source": "github",
-        "repo": "DietrichGebert/ponytail"
-      }
-    }
   },
   "outputStyle": "Concise",
   "env": {
